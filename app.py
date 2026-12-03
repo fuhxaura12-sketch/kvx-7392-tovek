@@ -63,7 +63,7 @@ UI_SETTINGS_FILE = os.path.join(BASE, "ui_settings.json")
 LOG_BUFFER = deque(maxlen=1000)
 LOG_LOCK = RLock()
 SETTINGS_LOCK = RLock()
-UI_SETTINGS = {"jwt_api_url": None, "auto_refresh_enabled": True, "force_refresh_0300_enabled": True}
+UI_SETTINGS = {"jwt_api_url": None, "auto_refresh_enabled": True, "force_refresh_0300_enabled": True, "auto_retry_enabled": True}
 
 def _load_ui_settings():
     global JWT_API_URL
@@ -77,6 +77,8 @@ def _load_ui_settings():
                     JWT_API_URL = UI_SETTINGS["jwt_api_url"]
                 if isinstance(_d.get("auto_refresh_enabled"), bool):
                     UI_SETTINGS["auto_refresh_enabled"] = _d["auto_refresh_enabled"]
+                if isinstance(_d.get("auto_retry_enabled"), bool):
+                    UI_SETTINGS["auto_retry_enabled"] = _d["auto_retry_enabled"]
                 if isinstance(_d.get("force_refresh_0300_enabled"), bool):
                     UI_SETTINGS["force_refresh_0300_enabled"] = _d["force_refresh_0300_enabled"]
                 elif isinstance(_d.get("force_refresh_0350_enabled"), bool):
@@ -98,6 +100,7 @@ def _ui_settings_snapshot():
         "jwt_api_url": JWT_API_URL,
         "auto_refresh_enabled": bool(UI_SETTINGS.get("auto_refresh_enabled", True)),
         "force_refresh_0300_enabled": bool(UI_SETTINGS.get("force_refresh_0300_enabled", True)),
+        "auto_retry_enabled": bool(UI_SETTINGS.get("auto_retry_enabled", True)),
     }
 
 def fetch_ob_version() -> None:
@@ -527,7 +530,54 @@ def refresh_one_account(label):
     log(f"[FORCE-GEN] {label} => token gen failed (0 tokens)")
     return 0, len(failed_accs)
 
-def refresh_all_accounts():
+def _slot_limit_finished(n):
+    """True when a slot's manager limit is finished (used >= limit).
+    Unknown slot / manager error -> False (safe default: generate)."""
+    try:
+        usage = MANAGER.slot_usage(n)
+        if usage is None:
+            return False
+        used, limit = usage
+        return used >= limit
+    except Exception:
+        return False
+
+
+def _failed_accounts(label):
+    """[(uid, password)] from failed_{label}, or [] — retry fuel."""
+    return load_accounts_from(os.path.join(FAILED_DIR, f"failed_{label}"))
+
+
+def _label_for_slot(n):
+    return "account.txt" if int(n) == 0 else f"account{int(n)}.txt"
+
+
+def _slot_for_label(label):
+    if label == "account.txt":
+        return 0
+    m = re.fullmatch(r"account(\d+)\.txt", label)
+    return int(m.group(1)) if m else None
+
+
+# Last full-refresh outcome, for the auto-retry collector:
+# {"skipped": [labels skipped by the 6h limit rule], "failed": [labels with failed accounts]}.
+LAST_ALL_REFRESH = {"skipped": [], "failed": []}
+ALL_REFRESH_LOCK = threading.Lock()
+GEN_ROUND_RUNNING = threading.Event()
+
+
+def refresh_all_accounts(skip_exhausted=False):
+    """Serialized wrapper: never two full refreshes at once; the
+    auto-retry worker pauses while a round runs (GEN_ROUND_RUNNING)."""
+    with ALL_REFRESH_LOCK:
+        GEN_ROUND_RUNNING.set()
+        try:
+            return _refresh_all_accounts_inner(skip_exhausted=skip_exhausted)
+        finally:
+            GEN_ROUND_RUNNING.clear()
+
+
+def _refresh_all_accounts_inner(skip_exhausted=False):
     global TOKEN_CACHE, LAST_REFRESH
 
     slots = []
@@ -545,12 +595,23 @@ def refresh_all_accounts():
     log(f"[ALL-REFRESH] Starting sequential refresh — {len(slots)} file(s), {TOKEN_GAP}s gap between each.")
 
     summary = {}
+    skipped = []
 
     for idx, (label, acc_path, tok_path, is_main) in enumerate(slots):
 
         if idx > 0:
             log(f"[ALL-REFRESH] Gap: waiting {TOKEN_GAP}s before {label}...")
             time.sleep(TOKEN_GAP)
+
+        # V6 6h skip rule: a limit-finished slot gets NO JWT generation
+        # in the 6h round (its tokens are useless until the 04:00 reset;
+        # the 03:00 force refresh still generates them — see below).
+        slot_n = 0 if label == "account.txt" else int(re.fullmatch(r"account(\d+)\.txt", label).group(1))
+        if skip_exhausted and _slot_limit_finished(slot_n):
+            log(f"[ALL-REFRESH] {label} => SKIPPED (limit finished — no JWT gen in 6h round)")
+            summary[label] = 0
+            skipped.append(label)
+            continue
 
         accs = load_accounts_from(acc_path)
         if not accs:
@@ -600,6 +661,8 @@ def refresh_all_accounts():
 
     total = sum(summary.values())
     log(f"[ALL-REFRESH] Complete — {len(summary)} file(s) processed, {total} total tokens.")
+    LAST_ALL_REFRESH["skipped"] = skipped
+    LAST_ALL_REFRESH["failed"] = [label for (label, _a, _t, _m) in slots if _failed_accounts(label)]
     return summary
 
 def auto_refresh():
@@ -614,9 +677,10 @@ def auto_refresh():
         elapsed += 60
         if elapsed >= 21600:
             elapsed = 0
-            log("Auto refresh (6h) — all accounts...")
+            log("Auto refresh (6h) — all accounts (limit-finished slots skipped)...")
             try:
-                refresh_all_accounts()
+                refresh_all_accounts(skip_exhausted=True)
+                _schedule_retry_round("6h")
             except Exception as _e:
                 log(f"Auto refresh failed: {_e}")
 
@@ -643,12 +707,158 @@ def scheduled_refresh_300am():
         log("03:00 BDT force refresh firing — all accounts...")
         try:
             refresh_all_accounts()
+            _schedule_retry_round("0300")
         except Exception as _e:
             log(f"03:00 refresh failed: {_e}")
         time.sleep(60)
 
+# ----------------------------------------------------------------------
+# V6 failed-generation auto-retry.
+# After a SCHEDULED round (6h or 03:00) ends, each slot that failed
+# gets its own independent retry job: first retry 10 min after the
+# round, then up to 10 attempts with a 2-min gap. Only the FAILED
+# accounts (failed_{label}) are retried; new tokens MERGE into the
+# slot's existing token file — good tokens are never wiped. After
+# 10 failed attempts the slot is failed FOR THAT SESSION (logged +
+# one admin notify); the next scheduled round tries fresh.
+# Manual / upload generation is NOT retried automatically.
+# ----------------------------------------------------------------------
+RETRY_FIRST_DELAY = 600   # 10 min after the round ends
+RETRY_GAP = 120           # 2 min between attempts
+RETRY_MAX_ATTEMPTS = 10
+RETRY_JOBS = {}
+RETRY_LOCK = RLock()
+RETRY_ROUND_SEQ = 0
+
+
+def _schedule_retry_round(kind):
+    """Arm one retry job per failed slot of the round that just ended.
+    Jobs from an older round are folded away — the new round's
+    results replace them."""
+    global RETRY_ROUND_SEQ
+    if not UI_SETTINGS.get("auto_retry_enabled", True):
+        return
+    skipped = set(LAST_ALL_REFRESH.get("skipped", []))
+    RETRY_ROUND_SEQ += 1
+    session = RETRY_ROUND_SEQ
+    now = time.time()
+    with RETRY_LOCK:
+        if RETRY_JOBS:
+            log(f"[AUTO-RETRY] {len(RETRY_JOBS)} old job(s) folded into new {kind} round")
+            RETRY_JOBS.clear()
+        for n in _discovered_slots():
+            label = _label_for_slot(n)
+            if label in skipped:
+                continue  # limit-finished slots are skipped on purpose
+            failed = _failed_accounts(label)
+            if not failed:
+                continue
+            RETRY_JOBS[label] = {
+                "label": label, "slot": n, "attempts": 0,
+                "next_at": now + RETRY_FIRST_DELAY, "session": session,
+                "notified": False, "failed_count": len(failed),
+            }
+            log(f"[AUTO-RETRY] {label}: {len(failed)} failed account(s) — first retry in 10 min (session {session})")
+
+
+def _retry_failed_slot(label):
+    """One retry attempt for ONE slot: generate JWTs for only its
+    failed accounts and merge the new tokens into the slot's token
+    file. Returns (new_token_count, still_failed_count)."""
+    global TOKEN_CACHE, LAST_REFRESH
+    n = _slot_for_label(label)
+    if n is None:
+        return 0, 0
+    failed_path = os.path.join(FAILED_DIR, f"failed_{label}")
+    accs = _failed_accounts(label)
+    if not accs:
+        return 0, 0
+    acc_path, tok_path = _slot_paths(n)
+    if not os.path.exists(acc_path):
+        log(f"[AUTO-RETRY] {label}: account file gone — job dropped")
+        return 0, 0
+    log(f"[AUTO-RETRY] {label}: retrying {len(accs)} failed account(s)...")
+    toks, still_failed = _gen_tokens_with_failed(accs)
+    # Rewrite the failed file with what STILL fails (or delete it).
+    try:
+        if still_failed:
+            with open(failed_path, "w") as ff:
+                for u, pw in still_failed:
+                    ff.write(f"{u}:{pw}\n")
+        elif os.path.exists(failed_path):
+            os.remove(failed_path)
+    except Exception as _e:
+        log(f"[AUTO-RETRY] {label}: could not update failed file: {_e}")
+    if toks:
+        existing = load_tokens_from(tok_path)
+        seen = {t.get("token") for t in existing if isinstance(t, dict)}
+        merged = list(existing)
+        for t in toks:
+            if t.get("token") not in seen:
+                merged.append(t)
+                seen.add(t.get("token"))
+        if n == 0:
+            with CACHE_LOCK:
+                TOKEN_CACHE = merged
+                save_tokens(merged)
+                LAST_REFRESH = datetime.now()
+        else:
+            save_tokens_to(tok_path, merged)
+        log(f"[AUTO-RETRY] {label}: +{len(toks)} tokens merged ({len(merged)} total)")
+    return len(toks), len(still_failed)
+
+
+def _retry_attempt(job):
+    """Run one scheduled attempt for a job.
+    Returns 'done' | 'retry' | 'session_failed'. Never raises."""
+    label = job["label"]
+    try:
+        new_tokens, still_failed = _retry_failed_slot(label)
+    except Exception as _e:
+        log(f"[AUTO-RETRY] {label}: attempt error: {_e}")
+        new_tokens, still_failed = 0, len(_failed_accounts(label))
+    if still_failed == 0:
+        if new_tokens > 0:
+            log(f"[AUTO-RETRY] {label}: all failed accounts recovered ✅ — slot serves again")
+        else:
+            log(f"[AUTO-RETRY] {label}: nothing left to retry — job done")
+        return "done"
+    job["attempts"] += 1
+    if job["attempts"] >= RETRY_MAX_ATTEMPTS:
+        if not job.get("notified"):
+            job["notified"] = True
+            log(f"[AUTO-RETRY] {label}: FAILED after {RETRY_MAX_ATTEMPTS} attempts — failed for this session, next round tries fresh")
+            _notify_admin(f"❌ <b>Auto-retry failed:</b> <code>{label}</code> — {still_failed} account(s) still failing after {RETRY_MAX_ATTEMPTS} tries. Next scheduled round will try again.")
+        return "session_failed"
+    job["next_at"] = time.time() + RETRY_GAP
+    log(f"[AUTO-RETRY] {label}: attempt {job['attempts']}/{RETRY_MAX_ATTEMPTS} — +{new_tokens} tokens, {still_failed} still failing; next in 2 min")
+    return "retry"
+
+
+def _auto_retry_worker():
+    while True:
+        time.sleep(20)
+        if GEN_ROUND_RUNNING.is_set():
+            continue  # a generation round is running — wait, don't collide
+        now = time.time()
+        with RETRY_LOCK:
+            due = [job for job in list(RETRY_JOBS.values()) if job["next_at"] <= now]
+        for job in due:
+            if GEN_ROUND_RUNNING.is_set():
+                break
+            try:
+                outcome = _retry_attempt(job)
+            except Exception as _e:
+                log(f"[AUTO-RETRY] {job['label']}: worker error: {_e}")
+                outcome = "retry"
+            if outcome in ("done", "session_failed"):
+                with RETRY_LOCK:
+                    RETRY_JOBS.pop(job["label"], None)
+
+
 threading.Thread(target=auto_refresh, daemon=True).start()
 threading.Thread(target=scheduled_refresh_300am, daemon=True).start()
+threading.Thread(target=_auto_retry_worker, daemon=True).start()
 
 KEY = b'Yg&tc%DEuh6%Zc^8'
 IV = b'6oyZDr22E3ychjM%'
@@ -881,6 +1091,7 @@ def index():
         "client": {"release": RELEASE_VERSION, "unity": UNITY_VERSION},
         "endpoints": {
             "/like": "MAIN API (gateway) ?uid=X&server_name=BD&key=KEY — routes to the current attached slot",
+            "/likez": "SECOND MAIN API (gateway) — same as /like, own attach pool + current slot",
             "/likeN": "Direct per-file API (/like0 = account.txt)",
             "/remain": "Check a customer key: ?key=KEY -> limit/used/remaining/expiry",
             "/likeN": "Per-account-file endpoints — dynamic, accountN.txt যতটা থাকবে ততটা চলবে",
@@ -904,16 +1115,31 @@ def like():
     in the stats block below as "key remains".
     Direct per-file access still lives at /likeN (/like0 = account.txt).
     """
-    uid = request.args.get("uid")
-    server = request.args.get("server_name", "BD")
-    key = request.args.get("key", "")
+    return _serve_main("like", request.args.get("uid"), request.args.get("server_name", "BD"), request.args.get("key", ""))
+
+
+@app.route("/likez")
+def likez():
+    """Second MAIN API (gateway) — identical to /like in every way
+    (same keys, same two-block response, same 429/503 rules), but it
+    serves from its OWN attach pool + current pointer. A slot can be
+    attached to /like, /likez, both, or neither."""
+    return _serve_main("likez", request.args.get("uid"), request.args.get("server_name", "BD"), request.args.get("key", ""))
+
+
+def _serve_main(main, uid, server, key):
+    """Shared gateway handler for /like and /likez. Keys are global
+    and shared across both mains; only the pool / current pointer /
+    alert namespace differ per main."""
     discovered = _discovered_slots()
+    tag = "MAIN" if main == "like" else "MAINZ"
+    endpoint = "/like" if main == "like" else "/likez"
     # Dead-slot skip: if the current slot has no usable tokens (e.g. all
     # its JWTs failed), refund and move on to the next attached slot
     # instead of leaving the main API stuck on a dead API.
     tried = set()
     while True:
-        err, info, slot_n = MANAGER.begin(key, discovered, exclude=tried)
+        err, info, slot_n = MANAGER.begin(key, discovered, exclude=tried, main=main)
         if err == "invalid_key":
             return jsonify({"error": "Invalid or missing API key", "status": 403}), 403
         if err == "expired":
@@ -925,8 +1151,8 @@ def like():
                 _notify_admin(f"🔑 <b>Key-র limit শেষ:</b> <code>{key}</code>\nওই key দিয়ে আর like যাবে না (আজকের জন্য)।")
             return jsonify({"error": "Daily/Total Limit reached for this key.", "status": 429, "remains": f"(0/{info['limit']})"}), 429
         if err == "no_slot":
-            if MANAGER.should_alert("all_over", ""):
-                _notify_admin("🔴 <b>সব attached API-র limit শেষ / detached!</b>\nMain API এখন কাউকে like দিতে পারছে না। নতুন API attach করো অথবা limit reset করো।")
+            if MANAGER.should_alert("all_over_likez" if main == "likez" else "all_over", ""):
+                _notify_admin(f"🔴 <b>সব attached API-র limit শেষ / detached!</b>\n{endpoint} এখন কাউকে like দিতে পারছে না। নতুন API attach করো অথবা limit reset করো.")
             return jsonify({"error": "All main APIs are limit-over or detached. Try later.", "status": 503}), 503
         try:
             tokens = _slot_tokens(slot_n)
@@ -936,7 +1162,7 @@ def like():
             break
         MANAGER.rollback(key, slot_n)
         tried.add(slot_n)
-        log(f"[MAIN] /like{slot_n} has no tokens — rotating to next API (tried: {sorted(tried)})")
+        log(f"[{tag}] /like{slot_n} has no tokens — rotating to next API (tried: {sorted(tried)})")
     try:
         result = process_like(uid, server, ADMIN_KEYS[0], token_list=tokens)
     except Exception as e:
@@ -951,10 +1177,10 @@ def like():
         # User rule: 0 likes delivered -> limit is NOT cut (refund key + slot)
         MANAGER.rollback(key, slot_n)
     if primary.get("status") == 1 and given and int(given) > 0:
-        _view = {s["n"]: s for s in MANAGER.slot_view(discovered)}
+        _view = {s["n"]: s for s in MANAGER.slot_view(discovered, main=main)}
         _sv = _view.get(slot_n)
-        if _sv and _sv["exhausted"] and MANAGER.should_alert("slot_exhausted", slot_n):
-            _pool = MANAGER.pool_slots(discovered)
+        if _sv and _sv["exhausted"] and MANAGER.should_alert("slot_exhausted_likez" if main == "likez" else "slot_exhausted", slot_n):
+            _pool = MANAGER.pool_slots(discovered, main=main)
             _notify_admin(
                 f"⚠️ <b>/like{slot_n}-এর limit শেষ</b> ({_sv['used']}/{_sv['limit']})\n"
                 f"Rotation pool এখন: {', '.join('/like' + str(_x) for _x in _pool) if _pool else '— কোনো API available নাই —'}"
@@ -965,7 +1191,7 @@ def like():
     # is already integrated in many places and must not change.
     # The customer key's remain goes in the stats block BELOW instead.
     stats["key remains"] = f"({remain}/{limit})"
-    log(f"[MAIN] UID {uid} served by /like{slot_n} — given={given} key remain={remain}/{limit}")
+    log(f"[{tag}] UID {uid} served by /like{slot_n} — given={given} key remain={remain}/{limit}")
     return Response(build_response_text(primary, stats), status=code, mimetype="application/json")
 
 
@@ -1218,6 +1444,7 @@ def ui_api_status():
         "jwt_api_url": JWT_API_URL,
         "auto_refresh_enabled": bool(UI_SETTINGS.get("auto_refresh_enabled", True)),
         "force_refresh_0300_enabled": bool(UI_SETTINGS.get("force_refresh_0300_enabled", True)),
+        "auto_retry_enabled": bool(UI_SETTINGS.get("auto_retry_enabled", True)),
         "last_refresh": LAST_REFRESH.isoformat() if LAST_REFRESH else None,
         "accounts": accounts,
         "total_accounts": sum(a["accounts"] for a in accounts),
@@ -1265,6 +1492,12 @@ def ui_api_settings():
             UI_SETTINGS["force_refresh_0300_enabled"] = v
             changed.append("force_refresh_0300_enabled")
             log(f"[UI] 03:00 force refresh {'ENABLED' if v else 'DISABLED'}")
+    if "auto_retry_enabled" in data:
+        v = bool(data.get("auto_retry_enabled"))
+        if v != UI_SETTINGS.get("auto_retry_enabled", True):
+            UI_SETTINGS["auto_retry_enabled"] = v
+            changed.append("auto_retry_enabled")
+            log(f"[UI] failed-generation auto-retry {'ENABLED' if v else 'DISABLED'}")
     if changed:
         _save_ui_settings()
     return jsonify({"ok": True, "changed": changed, "settings": _ui_settings_snapshot()})
@@ -1451,26 +1684,42 @@ def ui_api_account_force_gen(name):
     return jsonify({"ok": True, "file": name, "msg": "FORCE JWT GEN started in background — watch logs"})
 
 
-@app.route("/ui/api/manager")
-@_ui_login_required
-def ui_api_manager():
-    disc = _discovered_slots()
-    st = MANAGER.global_status(disc)
+def _manager_bundle(disc, main="like"):
+    """One main's manager bundle: status + settings + keys + tests."""
+    st = MANAGER.global_status(disc, main=main)
     st["settings"] = MANAGER.settings()
     st["keys"] = MANAGER.daily_report(disc)["keys"]
     with SLOT_TEST_LOCK:
         st["tests"] = dict(SLOT_TEST_RESULTS)
+    return st
+
+
+@app.route("/ui/api/manager")
+@_ui_login_required
+def ui_api_manager():
+    disc = _discovered_slots()
+    st = _manager_bundle(disc, main="like")
+    st["likez"] = _manager_bundle(disc, main="likez")
     return jsonify({"ok": True, **st})
+
+
+@app.route("/ui/api/manager/likez")
+@_ui_login_required
+def ui_api_manager_likez():
+    return jsonify({"ok": True, **_manager_bundle(_discovered_slots(), main="likez")})
 
 
 @app.route("/ui/api/manager/next", methods=["POST"])
 @_ui_login_required
 def ui_api_manager_next():
-    cur, changed = MANAGER.next_api(_discovered_slots())
+    d = request.get_json(silent=True) or {}
+    main = "likez" if (d.get("main") or request.args.get("main")) == "likez" else "like"
+    cur, changed = MANAGER.next_api(_discovered_slots(), main=main)
     if cur is None:
         return jsonify({"error": "no attached API with remain available"}), 400
-    log(f"[UI] MAIN API manual transfer -> /like{cur} (changed={changed})")
-    return jsonify({"ok": True, "current": cur, "changed": changed, "msg": f"Main API now on /like{cur}"})
+    endpoint = "/likez" if main == "likez" else "/like"
+    log(f"[UI] {endpoint} MAIN API manual transfer -> /like{cur} (changed={changed})")
+    return jsonify({"ok": True, "current": cur, "changed": changed, "main": main, "msg": f"{endpoint} Main API now on /like{cur}"})
 
 
 @app.route("/ui/api/manager/slot/<int:n>", methods=["POST"])
@@ -1478,7 +1727,8 @@ def ui_api_manager_next():
 def ui_api_manager_slot(n):
     d = request.get_json(silent=True) or {}
     if "attached" in d:
-        MANAGER.set_attached(n, bool(d["attached"]))
+        main = "likez" if d.get("main") == "likez" else "like"
+        MANAGER.set_attached(n, bool(d["attached"]), main=main)
     if "limit" in d:
         try:
             MANAGER.set_limit(n, int(d["limit"]))
@@ -1486,7 +1736,8 @@ def ui_api_manager_slot(n):
             return jsonify({"error": "limit must be a number"}), 400
     if d.get("reset"):
         MANAGER.reset_slot_usage(n)
-    return jsonify({"ok": True, "slots": MANAGER.slot_view(_discovered_slots())})
+    disc = _discovered_slots()
+    return jsonify({"ok": True, "slots": MANAGER.slot_view(disc), "slots_likez": MANAGER.slot_view(disc, main="likez")})
 
 
 @app.route("/ui/api/manager/settings", methods=["POST"])
@@ -1597,11 +1848,8 @@ def ui_api_dashboard():
     # stay untouched, this one only bundles them so the UI polls once.
     accounts = _list_account_files()
     disc = _discovered_slots()
-    st = MANAGER.global_status(disc)
-    st["settings"] = MANAGER.settings()
-    st["keys"] = MANAGER.daily_report(disc)["keys"]
-    with SLOT_TEST_LOCK:
-        st["tests"] = dict(SLOT_TEST_RESULTS)
+    st = _manager_bundle(disc, main="like")
+    stz = _manager_bundle(disc, main="likez")
     status = {
         "ok": True,
         "time_bd": get_bd_time().strftime("%Y-%m-%d %H:%M:%S BDT"),
@@ -1609,13 +1857,14 @@ def ui_api_dashboard():
         "jwt_api_url": JWT_API_URL,
         "auto_refresh_enabled": bool(UI_SETTINGS.get("auto_refresh_enabled", True)),
         "force_refresh_0300_enabled": bool(UI_SETTINGS.get("force_refresh_0300_enabled", True)),
+        "auto_retry_enabled": bool(UI_SETTINGS.get("auto_retry_enabled", True)),
         "last_refresh": LAST_REFRESH.isoformat() if LAST_REFRESH else None,
         "accounts": accounts,
         "total_accounts": sum(a["accounts"] for a in accounts),
         "total_tokens": sum(a["tokens"] for a in accounts),
         "main_tokens": len(TOKEN_CACHE) if TOKEN_CACHE else len(load_tokens()),
     }
-    return jsonify({"ok": True, "status": status, "manager": st, "failed": _failed_summary()})
+    return jsonify({"ok": True, "status": status, "manager": st, "manager_likez": stz, "failed": _failed_summary()})
 
 
 @app.route("/ui/api/backup")
