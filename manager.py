@@ -88,13 +88,34 @@ def _default_state():
         "keys": {},
         "slots": {},
         "current": None,
+        "current_likez": None,
         "rotate_last": None,
+        "rotate_last_likez": None,
         "slot_order": [],
         "alerts_sent": {},
         "global_used": 0,
         "last_reset_date": "",
         "settings": {"auto_attach_new": True, "default_limit": DEFAULT_SLOT_LIMIT, "alerts_enabled": True, "pool_size": 3},
     }
+
+
+# Two main gateways share keys + slot usage, but each has its own
+# attach pool + current pointer: "like" (/like) and "likez" (/likez).
+MAIN_LIKE = "like"
+MAIN_LIKEZ = "likez"
+MAIN_NAMES = (MAIN_LIKE, MAIN_LIKEZ)
+
+
+def _attached_field(main):
+    return "attached_likez" if main == MAIN_LIKEZ else "attached"
+
+
+def _current_field(main):
+    return "current_likez" if main == MAIN_LIKEZ else "current"
+
+
+def _rotate_field(main):
+    return "rotate_last_likez" if main == MAIN_LIKEZ else "rotate_last"
 
 
 def _is_int(v):
@@ -149,6 +170,10 @@ def validate_state(data):
                 return False, f"slot '{n}' must be an object"
             if not isinstance(slot.get("attached"), bool):
                 return False, f"slot '{n}' attached must be true/false"
+            # V6: attached_likez is optional (old states don't have it)
+            # but when present it must be a bool.
+            if "attached_likez" in slot and not isinstance(slot.get("attached_likez"), bool):
+                return False, f"slot '{n}' attached_likez must be true/false"
             if not _is_int(slot.get("limit")) or slot["limit"] < 1:
                 return False, f"slot '{n}' limit must be an integer >= 1"
             if not _is_int(slot.get("used")) or slot["used"] < 0:
@@ -174,6 +199,10 @@ def validate_state(data):
             return False, "state 'last_reset_date' must be a string"
         if "rotate_last" in data and data["rotate_last"] is not None and (not _is_int(data["rotate_last"]) or data["rotate_last"] < 0):
             return False, "state 'rotate_last' must be null or a non-negative integer"
+        if "current_likez" in data and data["current_likez"] is not None and (not _is_int(data["current_likez"]) or data["current_likez"] < 0):
+            return False, "state 'current_likez' must be null or a non-negative integer"
+        if "rotate_last_likez" in data and data["rotate_last_likez"] is not None and (not _is_int(data["rotate_last_likez"]) or data["rotate_last_likez"] < 0):
+            return False, "state 'rotate_last_likez' must be null or a non-negative integer"
         if "alerts_sent" in data and not isinstance(data["alerts_sent"], dict):
             return False, "state 'alerts_sent' must be an object"
         return True, None
@@ -205,6 +234,8 @@ class Manager:
         state["settings"].setdefault("alerts_enabled", True)
         state["settings"].setdefault("pool_size", 3)
         state.setdefault("rotate_last", None)
+        state.setdefault("current_likez", None)
+        state.setdefault("rotate_last_likez", None)
         self._s = state
 
     # -- internal ------------------------------------------------------
@@ -220,14 +251,27 @@ class Manager:
         if slot is None:
             slot = {
                 "attached": bool(self._s["settings"].get("auto_attach_new", True)),
+                # V6: a slot is NOT auto-attached to /likez — the admin
+                # picks likez slots explicitly (old slots default False).
+                "attached_likez": False,
                 "limit": int(self._s["settings"].get("default_limit", DEFAULT_SLOT_LIMIT)),
                 "used": 0,
             }
             self._s["slots"][key] = slot
         slot.setdefault("attached", True)
+        slot.setdefault("attached_likez", False)
         slot.setdefault("limit", int(self._s["settings"].get("default_limit", DEFAULT_SLOT_LIMIT)))
         slot.setdefault("used", 0)
         return slot
+
+    def slot_usage(self, n):
+        """(used, limit) for one slot, or None when the slot is unknown.
+        Used by the 6h refresh skip rule (app.py)."""
+        with self._lock:
+            slot = self._s["slots"].get(str(int(n)))
+            if slot is None:
+                return None
+            return int(slot.get("used", 0)), int(slot.get("limit", DEFAULT_SLOT_LIMIT))
 
     def _key(self, name):
         info = self._s["keys"].get(name)
@@ -277,48 +321,51 @@ class Manager:
                 self._save()
             return order
 
-    def _available(self, discovered):
+    def _available(self, discovered, main=MAIN_LIKE):
+        field = _attached_field(main)
         out = []
         for n in self.effective_order(discovered):
             slot = self._slot(n)
-            if slot["attached"] and int(slot["used"]) < int(slot["limit"]):
+            if slot[field] and int(slot["used"]) < int(slot["limit"]):
                 out.append(n)
         return out
 
     # -- rotation pool --------------------------------------------------
-    def pool_slots(self, discovered):
+    def pool_slots(self, discovered, main=MAIN_LIKE):
         """The active rotation pool: the first `pool_size` available
         (attached + has remain) slots in effective order. Requests
         rotate inside this pool; when a member's limit ends it drops
         out and the next slot behind slides into the pool."""
         with self._lock:
             size = max(1, int(self._s["settings"].get("pool_size", 3)))
-            return self._available(discovered)[:size]
+            return self._available(discovered, main)[:size]
 
-    def _pick_slot(self, discovered, exclude=()):
+    def _pick_slot(self, discovered, exclude=(), main=MAIN_LIKE):
         excl = {int(x) for x in exclude}
-        avail = [n for n in self._available(discovered) if n not in excl]
+        avail = [n for n in self._available(discovered, main) if n not in excl]
         if not avail:
             return None
         size = max(1, int(self._s["settings"].get("pool_size", 3)))
         pool = avail[:size]
-        last = self._s.get("rotate_last")
+        rotate_field = _rotate_field(main)
+        last = self._s.get(rotate_field)
         if last is not None and int(last) in pool:
             nxt = pool[(pool.index(int(last)) + 1) % len(pool)]
         else:
             nxt = pool[0]
-        self._s["rotate_last"] = nxt
+        self._s[rotate_field] = nxt
         return nxt
 
-    def _resolve_current(self, discovered):
-        avail = self._available(discovered)
+    def _resolve_current(self, discovered, main=MAIN_LIKE):
+        avail = self._available(discovered, main)
         if not avail:
             return None
-        cur = self._s.get("current")
+        current_field = _current_field(main)
+        cur = self._s.get(current_field)
         if cur is not None and int(cur) in avail:
             return int(cur)
         nxt = avail[0]
-        self._s["current"] = nxt
+        self._s[current_field] = nxt
         return nxt
 
     # -- daily reset (GG: 04:00 BD) ------------------------------------
@@ -346,19 +393,23 @@ class Manager:
             self._save()
             return dict(self._slot(n))
 
-    def slot_view(self, discovered):
+    def slot_view(self, discovered, main=MAIN_LIKE):
         with self._lock:
             self.check_daily_reset()
-            pool = self.pool_slots(discovered)
+            pool = self.pool_slots(discovered, main)
             cur = pool[0] if pool else None
-            self._s["current"] = cur
+            self._s[_current_field(main)] = cur
             self._save()
             out = []
             for n in self.effective_order(discovered):
                 slot = self._slot(n)
                 out.append({
                     "n": n,
-                    "attached": bool(slot["attached"]),
+                    "attached": bool(slot[_attached_field(main)]),
+                    # Both mains' flags, so one view can render both
+                    # columns (dashboard / Telegram daily report).
+                    "attached_like": bool(slot.get("attached", False)),
+                    "attached_likez": bool(slot.get("attached_likez", False)),
                     "limit": int(slot["limit"]),
                     "used": int(slot["used"]),
                     "remain": max(0, int(slot["limit"]) - int(slot["used"])),
@@ -368,23 +419,23 @@ class Manager:
                 })
             return out
 
-    def current_slot(self, discovered):
+    def current_slot(self, discovered, main=MAIN_LIKE):
         """Head of the rotation pool (first pool member), or None."""
         with self._lock:
             self.check_daily_reset()
-            pool = self.pool_slots(discovered)
+            pool = self.pool_slots(discovered, main)
             cur = pool[0] if pool else None
-            self._s["current"] = cur
+            self._s[_current_field(main)] = cur
             self._save()
             return cur
 
-    def next_api(self, discovered):
+    def next_api(self, discovered, main=MAIN_LIKE):
         """Manual window shift: send the pool's head API to the back
         of the order, so the next API comes to the front of the pool.
         Returns (new_head, changed)."""
         with self._lock:
             self.check_daily_reset()
-            avail = self._available(discovered)
+            avail = self._available(discovered, main)
             if not avail:
                 self._save()
                 return None, False
@@ -395,15 +446,15 @@ class Manager:
             order = self.effective_order(discovered)
             order = [n for n in order if n != head] + [head]
             self._s["slot_order"] = order
-            self._s["rotate_last"] = None
+            self._s[_rotate_field(main)] = None
             self._save()
-            new_avail = self._available(discovered)
+            new_avail = self._available(discovered, main)
             return (new_avail[0] if new_avail else None), True
 
-    def set_attached(self, n, attached):
+    def set_attached(self, n, attached, main=MAIN_LIKE):
         with self._lock:
             slot = self._slot(n)
-            slot["attached"] = bool(attached)
+            slot[_attached_field(main)] = bool(attached)
             self._save()
             return dict(slot)
 
@@ -433,6 +484,8 @@ class Manager:
             self._s["slots"].pop(str(int(n)), None)
             if self._s.get("current") is not None and int(self._s["current"]) == int(n):
                 self._s["current"] = None
+            if self._s.get("current_likez") is not None and int(self._s["current_likez"]) == int(n):
+                self._s["current_likez"] = None
             self._save()
 
     # -- settings -------------------------------------------------------
@@ -511,7 +564,7 @@ class Manager:
             return dict(info) if info else None
 
     # -- request flow ----------------------------------------------------
-    def begin(self, key_name, discovered, exclude=()):
+    def begin(self, key_name, discovered, exclude=(), main=MAIN_LIKE):
         """Validate key + slot, then pre-deduct (GG style).
 
         Returns (error_code, detail, slot_n):
@@ -531,7 +584,7 @@ class Manager:
                 return "expired", dict(info), None
             if int(info["used"]) >= int(info["limit"]):
                 return "key_limit", dict(info), None
-            slot_n = self._pick_slot(discovered, exclude=exclude)
+            slot_n = self._pick_slot(discovered, exclude=exclude, main=main)
             if slot_n is None:
                 return "no_slot", dict(info), None
             info["used"] = int(info["used"]) + 1
@@ -555,7 +608,7 @@ class Manager:
             self._s["global_used"] = max(0, int(self._s.get("global_used", 0)) - 1)
             self._save()
 
-    def skip_from(self, slot_n, discovered, exclude=()):
+    def skip_from(self, slot_n, discovered, exclude=(), main=MAIN_LIKE):
         """Move the current pointer past slot_n to the next available
         attached slot that is not in `exclude`. Used when a slot turns
         out to be dead (no tokens) mid-request. Returns the new current
@@ -563,14 +616,14 @@ class Manager:
         with self._lock:
             self.check_daily_reset()
             excl = {int(x) for x in exclude}
-            avail = [n for n in self._available(discovered) if n not in excl]
+            avail = [n for n in self._available(discovered, main) if n not in excl]
             if not avail:
                 self._save()
                 return None
             after = [n for n in avail if n > int(slot_n)]
             before = [n for n in avail if n < int(slot_n)]
             nxt = (after + before)[0]
-            self._s["current"] = nxt
+            self._s[_current_field(main)] = nxt
             self._save()
             return nxt
 
@@ -640,11 +693,20 @@ class Manager:
                     new_state["rotate_last"] = self._s.get("rotate_last")
                 else:
                     new_state["rotate_last"] = data["rotate_last"]
+                # V6: same treatment for the /likez rotation pointer.
+                if data.get("rotate_last_likez") is None:
+                    new_state["rotate_last_likez"] = self._s.get("rotate_last_likez")
+                else:
+                    new_state["rotate_last_likez"] = data["rotate_last_likez"]
                 new_state["settings"].setdefault("auto_attach_new", True)
                 new_state["settings"].setdefault("default_limit", DEFAULT_SLOT_LIMIT)
                 new_state["settings"].setdefault("alerts_enabled", True)
                 new_state["settings"].setdefault("pool_size", 3)
+                # Current pointers are re-resolved on next use (same as
+                # V4 did for "current"); old states without the likez
+                # fields import fine — they simply default to None.
                 new_state["current"] = None
+                new_state["current_likez"] = None
                 self._s = new_state
                 self._save()
                 return True, None
@@ -655,6 +717,7 @@ class Manager:
     def daily_report(self, discovered):
         with self._lock:
             st = self.global_status(discovered)
+            stz = self.global_status(discovered, main=MAIN_LIKEZ)
             keys = []
             for name, info in self._s["keys"].items():
                 keys.append({
@@ -673,17 +736,22 @@ class Manager:
                 "remain": st["remain"],
                 "current": st["current"],
                 "slots": st["slots"],
+                "current_likez": stz["current"],
+                "total_limit_likez": stz["total_limit"],
+                "remain_likez": stz["remain"],
+                "slots_likez": stz["slots"],
                 "keys": keys,
             }
 
     # -- status -----------------------------------------------------------
-    def global_status(self, discovered):
+    def global_status(self, discovered, main=MAIN_LIKE):
         with self._lock:
             self.check_daily_reset()
-            view = self.slot_view(discovered)
-            total = sum(s["limit"] for s in view if s["attached"])
-            remain = sum(s["remain"] for s in view if s["attached"])
-            pool = self.pool_slots(discovered)
+            view = self.slot_view(discovered, main)
+            field = _attached_field(main)
+            total = sum(s["limit"] for s in view if s[field])
+            remain = sum(s["remain"] for s in view if s[field])
+            pool = self.pool_slots(discovered, main)
             return {
                 "total_limit": total,
                 "global_used": int(self._s.get("global_used", 0)),
@@ -693,3 +761,10 @@ class Manager:
                 "slots": view,
                 "backend": self.store.backend,
             }
+
+    def main_statuses(self, discovered):
+        """Both mains' status in one call (dashboard / Telegram)."""
+        return {
+            MAIN_LIKE: self.global_status(discovered, main=MAIN_LIKE),
+            MAIN_LIKEZ: self.global_status(discovered, main=MAIN_LIKEZ),
+        }
