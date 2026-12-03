@@ -55,7 +55,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px 6px;b
 <div class="stickwrap">
 <header><div><h1>⚡ FuHx LIKE API — Dashboard</h1><div class="meta" id="clock">—</div></div>
 <div style="display:flex;gap:8px"><button class="btn btn-ghost" onclick="loadAll()">↻ Refresh</button><a class="btn btn-ghost" href="/ui/logout">Logout</a></div></header>
-<div class="topbar"><span>Main API: <b id="topMain">—</b></span><span>Remain: <b id="topRemain">—</b></span><span>Today: <b id="topDaily">—</b></span></div>
+<div class="topbar"><span>Main API: <b id="topMain">—</b></span><span>MainZ: <b id="topMainZ">—</b></span><span>Remain: <b id="topRemain">—</b></span><span>Today: <b id="topDaily">—</b></span></div>
 </div>
 <main>
 <div class="card"><div class="stat">
@@ -74,6 +74,11 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px 6px;b
 <p class="hint">Full Backup ZIP = manager state + settings + সব account file + token + failed file। Restore করলে সব ফিরে আসবে।</p>
 <div class="row"><input type="text" class="search" id="slotSearch" placeholder="🔍 Search API — e.g. like5" oninput="filterSlots()"></div>
 <div style="overflow:auto"><table><thead><tr><th>API</th><th>Used / Limit</th><th>Remain</th><th>Health</th><th>Main-এ কাজ করবে</th><th>Limit Set</th><th>Action</th></tr></thead><tbody id="mgrBody"><tr><td colspan="7">Loading…</td></tr></tbody></table></div>
+<h3 style="margin:16px 0 6px;font-size:15px;color:#eaffea">⚡ Second Main API — /likez</h3>
+<p class="desc" style="margin:0 0 12px;color:#8fae97;font-size:12.5px;line-height:1.5">একই key দিয়ে চলে, কিন্তু আলাদা pool — <code>/likez?uid=..&amp;server_name=BD&amp;key=..</code>। কোন slot কোন main-এ থাকবে, নিচে আলাদা করে on/off করো।</p>
+<div class="row"><span class="badge badge-on" id="mgrCurrentZ">Current: —</span><span class="badge" id="mgrRemainZ" style="background:#1a2a1e;color:#9fb3a5">Remain: —</span><button class="btn btn-green" onclick="mgrNext('likez')">⏭️ Next API (/likez)</button></div>
+<div class="row"><input type="text" class="search" id="slotSearchZ" placeholder="🔍 Search API — e.g. like5" oninput="filterSlots()"></div>
+<div style="overflow:auto"><table><thead><tr><th>API</th><th>Used / Limit</th><th>Remain</th><th>Health</th><th>/likez-এ কাজ করবে</th><th>Limit Set</th><th>Action</th></tr></thead><tbody id="mgrBodyZ"><tr><td colspan="7">Loading…</td></tr></tbody></table></div>
 <h3 style="margin:16px 0 6px;font-size:15px;color:#eaffea">🔑 Customer Keys</h3>
 <div class="row"><input type="text" id="keyName" placeholder="Key name (e.g. VIP_User1)" style="max-width:200px"><input type="text" id="keyType" placeholder="r1 / r2" style="max-width:80px"><input type="text" id="keyLimit" placeholder="Limit" style="max-width:90px"><input type="text" id="keyDur" placeholder="Duration: no / 1d / 1w / 1m" style="max-width:190px"><button class="btn btn-green" onclick="mgrCreateKey()">➕ Create Key</button></div>
 <p class="hint">r1 = রোজ 04:00 AM-এ used reset হয় • r2 = reset হয় না। Master key-র নামে key বানানো যাবে না।</p>
@@ -90,9 +95,10 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:8px 6px;b
 <p class="hint">Delete করলে ওই ফাইলের token cache-ও মুছে যাবে। Edit-এ প্রতি লাইনে <code>uid:password</code> লিখতে হবে।</p></div>
 
 <div class="grid">
-<div class="card"><h2><span class="step">3</span>JWT Auto-Generate</h2><p class="desc">6h পর পর + রাত 3:00 (BD) force refresh — দুইটাই এখান থেকে OFF করা যায়। OFF করলে permanent OFF (restart-এর পরেও OFF থাকবে)।</p>
+<div class="card"><h2><span class="step">3</span>JWT Auto-Generate</h2><p class="desc">6h পর পর + রাত 3:00 (BD) force refresh — দুইটাই এখান থেকে OFF করা যায়। OFF করলে permanent OFF (restart-এর পরেও OFF থাকবে)। Fail হলে auto-retry-ও এখান থেকে OFF করা যায়।</p>
 <div class="row"><label class="switch"><input type="checkbox" id="tAuto"><span class="slider"></span></label><label>6-hour auto-refresh (JWT generate)</label><span class="badge badge-on" id="bAuto">ON</span></div>
 <div class="row"><label class="switch"><input type="checkbox" id="tForce"><span class="slider"></span></label><label>03:00 BDT force refresh (রাত 3টা)</label><span class="badge badge-on" id="bForce">ON</span></div>
+<div class="row"><label class="switch"><input type="checkbox" id="tRetry"><span class="slider"></span></label><label>Failed auto-retry (fail হলে 10 মিনিট পর, 2 মিনিট gap-এ 10 বার)</label><span class="badge badge-on" id="bRetry">ON</span></div>
 <button class="btn btn-green" onclick="saveToggles()">💾 Save Toggles</button>
 <p class="hint">Tip: OFF করলে আর auto JWT generate হবে না — শুধু Manual Refresh বাটন চাপলে হবে।</p></div>
 
@@ -126,7 +132,7 @@ function snapInputs(tbody){const snap={focusId:null,focusVal:null,selStart:null,
 function restoreSnap(tbody,snap){if(!tbody||!snap)return;for(const id in snap.vals){const el=document.getElementById(id);if(el&&el.type==='text')el.value=snap.vals[id]}if(snap.focusId){const el=document.getElementById(snap.focusId);if(el){el.focus();if(snap.focusVal!==null&&snap.focusVal!==undefined&&el.type==='text'){el.value=snap.focusVal;try{if(snap.selStart!==null&&snap.selStart!==undefined)el.setSelectionRange(snap.selStart,snap.selEnd)}catch(e){}}}}}
 document.addEventListener('DOMContentLoaded',()=>{
   const j=document.getElementById('jwtUrl');if(j)j.addEventListener('input',()=>{jwtDirty=true});
-  for(const id of ['tAuto','tForce']){const el=document.getElementById(id);if(el)el.addEventListener('change',()=>{toggleDirty=true})}
+  for(const id of ['tAuto','tForce','tRetry']){const el=document.getElementById(id);if(el)el.addEventListener('change',()=>{toggleDirty=true})}
   for(const id of ['mgrDefLimit','mgrPool']){const el=document.getElementById(id);if(el)el.addEventListener('input',()=>{mgrDirty[id]=true})}
   for(const id of ['mgrAutoAttach','mgrAlerts']){const el=document.getElementById(id);if(el)el.addEventListener('change',()=>{mgrDirty[id]=true})}
   document.addEventListener('click',e=>{const b=e.target&&e.target.closest?e.target.closest('[data-act]'):null;if(!b)return;const act=b.dataset.act,n=b.dataset.n?parseInt(b.dataset.n):null;
@@ -136,7 +142,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     else if(act==='edit')openEdit(b.dataset.file||'');
     else if(act==='delfile')delFile(b.dataset.file||'');
     else if(act==='retry')retryFailed(b.dataset.source||'');
-    else if(act==='setlimit')mgrSetLimit(n);
+    else if(act==='setlimit')mgrSetLimit(n,b.dataset.main||'like');
     else if(act==='resetslot')mgrResetSlot(n);
     else if(act==='move')mgrMove(n,parseInt(b.dataset.dir||'0'));
     else if(act==='test')mgrTest(n);});
@@ -164,6 +170,15 @@ function healthBadge(n,accounts,tests){
   const tb=t?(t.running?' 🧪…':(t.ok?' 🧪✅':' 🧪❌')):' 🧪—';
   return '<span class="health">🎫 '+toks+' tokens'+tb+'</span>';
 }
+function slotRowsHTML(slots,accounts,tests,main){
+  if(!slots.length)return '<tr><td colspan="7">No account files yet — Upload one below.</td></tr>';
+  return slots.map(sl=>{
+    const pct=sl.limit?Math.min(100,Math.round(sl.used/sl.limit*100)):0;
+    const cls=pct>=100?'out':(pct>=80?'low':'');
+    const ep='/like'+sl.n;
+    const limId='mgrLim'+main+sl.n;
+    return '<tr data-search="'+ep+'"><td data-label="API"><b>'+ep+'</b> '+(sl.in_pool?' 🔄':'')+' <button class="btn-copy" data-act="copy" data-text="'+ep+'">📋 Copy</button></td><td data-label="Used / Limit">'+sl.used+'/'+sl.limit+'<div class="pbar '+cls+'"><div style="width:'+pct+'%"></div></div></td><td data-label="Remain">'+sl.remain+'</td><td data-label="Health">'+healthBadge(sl.n,accounts,tests)+'</td><td data-label="Main"><label class="switch"><input type="checkbox" '+(sl.attached?'checked':'')+' onchange="mgrToggle('+sl.n+',this.checked,\''+main+'\')"><span class="slider"></span></label></td><td data-label="Limit"><input type="text" id="'+limId+'" value="'+sl.limit+'" style="max-width:70px;padding:6px 8px"></td><td data-label="Action"><button class="btn btn-ghost btn-small" data-act="setlimit" data-n="'+sl.n+'" data-main="'+main+'">Set</button> <button class="btn btn-ghost btn-small" data-act="resetslot" data-n="'+sl.n+'">Reset</button> <button class="btn btn-ghost btn-small" data-act="move" data-n="'+sl.n+'" data-dir="-1">⬆️</button> <button class="btn btn-ghost btn-small" data-act="move" data-n="'+sl.n+'" data-dir="1">⬇️</button> <button class="btn btn-ghost btn-small" data-act="test" data-n="'+sl.n+'">🧪 Test</button></td></tr>'}).join('');
+}
 function renderDashboard(j){
   if(!j||typeof j!=='object'||!j.status||!j.manager||!j.failed){toast('Dashboard data incomplete — showing last good data',false);return}
   dashCache=j;
@@ -186,12 +201,22 @@ function renderDashboard(j){
   document.getElementById('sOb').textContent=s.ob_version;
   document.getElementById('sLast').textContent='Last refresh: '+(s.last_refresh||'—');
   if(!jwtDirty)setVal('jwtUrl',s.jwt_api_url);
-  if(!toggleDirty){setToggle('tAuto','bAuto',s.auto_refresh_enabled);setToggle('tForce','bForce',s.force_refresh_0300_enabled);}
+  if(!toggleDirty){setToggle('tAuto','bAuto',s.auto_refresh_enabled);setToggle('tForce','bForce',s.force_refresh_0300_enabled);setToggle('tRetry','bRetry',s.auto_retry_enabled!==false);}
+  const mz=(j.manager_likez&&typeof j.manager_likez==='object')?j.manager_likez:{slots:[],pool:[],remain:0,total_limit:0,global_used:0,settings:{},tests:{}};
+  mz.slots=Array.isArray(mz.slots)?mz.slots:[];
+  mz.pool=Array.isArray(mz.pool)?mz.pool:[];
+  mz.tests=(mz.tests&&typeof mz.tests==='object')?mz.tests:{};
+  if(typeof mz.remain!=='number')mz.remain=0;
+  if(typeof mz.total_limit!=='number')mz.total_limit=0;
   const pool=m.pool||[];
+  const poolz=mz.pool||[];
   document.getElementById('topMain').textContent=pool.length?('/like'+pool[0]):'— none —';
+  document.getElementById('topMainZ').textContent=poolz.length?('/like'+poolz[0]):'— none —';
   document.getElementById('topRemain').textContent=m.remain+'/'+m.total_limit;
   document.getElementById('topDaily').textContent=m.global_used;
   document.getElementById('mgrCurrent').textContent='🔄 Pool: '+(pool.length?pool.map(x=>'/like'+x).join(' • '):'— none —');
+  document.getElementById('mgrCurrentZ').textContent='🔄 Pool: '+(poolz.length?poolz.map(x=>'/like'+x).join(' • '):'— none —');
+  document.getElementById('mgrRemainZ').textContent='Remain (attached): '+mz.remain+'/'+mz.total_limit;
   setVal('mgrPool',m.settings.pool_size||3,'mgrPool');
   document.getElementById('mgrRemain').textContent='Remain (attached): '+m.remain+'/'+m.total_limit;
   document.getElementById('mgrToday').textContent='📈 Daily successful: '+m.global_used;
@@ -201,14 +226,14 @@ function renderDashboard(j){
   setVal('mgrDefLimit',m.settings.default_limit,'mgrDefLimit');
   const mb=document.getElementById('mgrBody');
   const mbSnap=snapInputs(mb);
-  {
-    mb.innerHTML=m.slots.length?m.slots.map(sl=>{
-      const pct=sl.limit?Math.min(100,Math.round(sl.used/sl.limit*100)):0;
-      const cls=pct>=100?'out':(pct>=80?'low':'');
-      const ep='/like'+sl.n;
-      return '<tr data-search="'+ep+'"><td data-label="API"><b>'+ep+'</b> '+(sl.in_pool?' 🔄':'')+' <button class="btn-copy" data-act="copy" data-text="'+ep+'">📋 Copy</button></td><td data-label="Used / Limit">'+sl.used+'/'+sl.limit+'<div class="pbar '+cls+'"><div style="width:'+pct+'%"></div></div></td><td data-label="Remain">'+sl.remain+'</td><td data-label="Health">'+healthBadge(sl.n,s.accounts,m.tests)+'</td><td data-label="Main"><label class="switch"><input type="checkbox" '+(sl.attached?'checked':'')+' onchange="mgrToggle('+sl.n+',this.checked)"><span class="slider"></span></label></td><td data-label="Limit"><input type="text" id="mgrLim'+sl.n+'" value="'+sl.limit+'" style="max-width:70px;padding:6px 8px"></td><td data-label="Action"><button class="btn btn-ghost btn-small" data-act="setlimit" data-n="'+sl.n+'">Set</button> <button class="btn btn-ghost btn-small" data-act="resetslot" data-n="'+sl.n+'">Reset</button> <button class="btn btn-ghost btn-small" data-act="move" data-n="'+sl.n+'" data-dir="-1">⬆️</button> <button class="btn btn-ghost btn-small" data-act="move" data-n="'+sl.n+'" data-dir="1">⬇️</button> <button class="btn btn-ghost btn-small" data-act="test" data-n="'+sl.n+'">🧪 Test</button></td></tr>'}).join(''):'<tr><td colspan="7">No account files yet — Upload one below.</td></tr>';
-  }
+  mb.innerHTML=slotRowsHTML(m.slots,s.accounts,m.tests,'like');
   restoreSnap(mb,mbSnap);
+  const mbz=document.getElementById('mgrBodyZ');
+  if(mbz){
+    const mbzSnap=snapInputs(mbz);
+    mbz.innerHTML=slotRowsHTML(mz.slots,s.accounts,mz.tests,'likez');
+    restoreSnap(mbz,mbzSnap);
+  }
   const kb=document.getElementById('keyBody');
   const kbSnap=snapInputs(kb);
   {
@@ -236,9 +261,9 @@ async function loadDashboard(){if(document.hidden)return;try{const j=await api('
 async function loadAll(){await loadDashboard()}
 async function loadManager(){await loadDashboard()}
 async function loadFailed(){try{if(dashCache){renderFailed(dashCache.failed);return}await loadDashboard()}catch(e){toast('Failed list load failed: '+e.message,false)}}
-function filterSlots(){const q=(document.getElementById('slotSearch').value||'').toLowerCase();document.querySelectorAll('#mgrBody tr[data-search]').forEach(tr=>{tr.style.display=!q||tr.dataset.search.toLowerCase().includes(q)?'':'none'})}
+function filterSlots(){const q=(document.getElementById('slotSearch').value||'').toLowerCase();const qz=((document.getElementById('slotSearchZ')||{}).value||'').toLowerCase();document.querySelectorAll('#mgrBody tr[data-search]').forEach(tr=>{tr.style.display=!q||tr.dataset.search.toLowerCase().includes(q)?'':'none'});document.querySelectorAll('#mgrBodyZ tr[data-search]').forEach(tr=>{tr.style.display=!qz||tr.dataset.search.toLowerCase().includes(qz)?'':'none'})}
 function filterKeys(){const q=(document.getElementById('keySearch').value||'').toLowerCase();document.querySelectorAll('#keyBody tr[data-search]').forEach(tr=>{tr.style.display=!q||tr.dataset.search.toLowerCase().includes(q)?'':'none'})}
-async function saveToggles(){try{await api('/ui/api/settings',{method:'POST',body:JSON.stringify({auto_refresh_enabled:document.getElementById('tAuto').checked,force_refresh_0300_enabled:document.getElementById('tForce').checked})});toggleDirty=false;toast('Toggles saved ✅');loadAll()}catch(e){toast(e.message,false)}}
+async function saveToggles(){try{await api('/ui/api/settings',{method:'POST',body:JSON.stringify({auto_refresh_enabled:document.getElementById('tAuto').checked,force_refresh_0300_enabled:document.getElementById('tForce').checked,auto_retry_enabled:document.getElementById('tRetry').checked})});toggleDirty=false;toast('Toggles saved ✅');loadAll()}catch(e){toast(e.message,false)}}
 async function saveJwt(){const u=document.getElementById('jwtUrl').value.trim();if(!u.startsWith('http')){toast('JWT URL must start with http',false);return}try{await api('/ui/api/settings',{method:'POST',body:JSON.stringify({jwt_api_url:u})});jwtDirty=false;toast('JWT API URL saved ✅');loadAll()}catch(e){toast(e.message,false)}}
 async function manualRefresh(){try{const r=await api('/ui/api/refresh',{method:'POST',body:'{}'});toast(r.msg)}catch(e){toast(e.message,false)}}
 async function createFile(){const f=document.getElementById('newFile').value.trim();if(!f){toast('File name দাও — e.g. account100.txt',false);return}try{await api('/ui/api/accounts',{method:'POST',body:JSON.stringify({file:f,content:''})});toast(f+' created ✅');document.getElementById('newFile').value='';loadAll()}catch(e){toast(e.message,false)}}
@@ -252,9 +277,9 @@ async function retryFailed(src){try{const r=await api('/ui/api/failed/'+encodeUR
 async function restoreBackup(){const inp=document.getElementById('backupFile');const box=document.getElementById('restoreResults');if(!inp.files||!inp.files[0]){toast('আগে backup .zip file choose করো',false);return}if(!confirm('Full backup restore করলে এখনকার account/key/limit/setting বদলে যাবে। নিশ্চিত?'))return;const fd=new FormData();fd.append('file',inp.files[0]);try{const r=await fetch('/ui/api/backup/restore',{method:'POST',body:fd});const j=await r.json();if(!r.ok)throw new Error(j.error||('HTTP '+r.status));let html='<div class="ok">✅ '+esc(j.msg||'Restored')+'</div>';if(j.errors&&j.errors.length)html+=j.errors.map(e=>'<div class="bad">❌ '+esc(e.file||'')+': '+esc(e.error||'')+'</div>').join('');if(box)box.innerHTML=html;toast(j.msg);inp.value='';loadAll()}catch(e){if(box)box.innerHTML='<div class="bad">❌ '+esc(e.message)+'</div>';toast(e.message,false)}}
 async function loadLogs(){if(document.hidden)return;if(!document.getElementById('autoLog').checked)return;try{const j=await api('/ui/api/logs?limit=200');const text=j.logs.join('\n')||'(no logs yet)';if(text===lastLogsText){document.getElementById('logCount').textContent=j.total+' logs';return}lastLogsText=text;const el=document.getElementById('logs');const wasBottom=(el.scrollHeight-el.scrollTop-el.clientHeight)<60;el.textContent=text;document.getElementById('logCount').textContent=j.total+' logs';if(document.getElementById('autoScroll').checked||wasBottom)el.scrollTop=el.scrollHeight;}catch(e){}}
 function clearLogs(){lastLogsText=null;document.getElementById('logs').textContent='(cleared — new logs will appear)'}
-async function mgrNext(){try{const j=await api('/ui/api/manager/next',{method:'POST',body:'{}'});toast(j.msg+' ✅');loadManager()}catch(e){toast(e.message,false)}}
-async function mgrToggle(n,on){try{await api('/ui/api/manager/slot/'+n,{method:'POST',body:JSON.stringify({attached:on})});toast('/like'+n+' main API: '+(on?'ON ✅':'OFF ❌'));loadManager()}catch(e){toast(e.message,false)}}
-async function mgrSetLimit(n){try{const el=document.getElementById('mgrLim'+n);if(!el){toast('Limit field not found',false);return}const v=(el.value||'').trim();const num=Number(v);if(!v||!Number.isFinite(num)||!Number.isInteger(num)||num<1||num>100000){toast('Limit must be a whole number 1–100000',false);return}await api('/ui/api/manager/slot/'+n,{method:'POST',body:JSON.stringify({limit:num})});toast('/like'+n+' limit → '+num+' ✅');loadManager()}catch(e){toast(e.message,false)}}
+async function mgrNext(main){main=main||'like';try{const j=await api('/ui/api/manager/next',{method:'POST',body:JSON.stringify({main})});toast(j.msg+' ✅');loadManager()}catch(e){toast(e.message,false)}}
+async function mgrToggle(n,on,main){main=main||'like';try{await api('/ui/api/manager/slot/'+n,{method:'POST',body:JSON.stringify({attached:on,main})});toast('/like'+n+' '+(main==='likez'?'/likez':'main API')+': '+(on?'ON ✅':'OFF ❌'));loadManager()}catch(e){toast(e.message,false)}}
+async function mgrSetLimit(n,main){main=main||'like';try{const el=document.getElementById('mgrLim'+main+n);if(!el){toast('Limit field not found',false);return}const v=(el.value||'').trim();const num=Number(v);if(!v||!Number.isFinite(num)||!Number.isInteger(num)||num<1||num>100000){toast('Limit must be a whole number 1–100000',false);return}await api('/ui/api/manager/slot/'+n,{method:'POST',body:JSON.stringify({limit:num})});toast('/like'+n+' limit → '+num+' ✅');loadManager()}catch(e){toast(e.message,false)}}
 async function mgrResetSlot(n){try{await api('/ui/api/manager/slot/'+n,{method:'POST',body:JSON.stringify({reset:true})});toast('/like'+n+' usage reset ✅');loadManager()}catch(e){toast(e.message,false)}}
 async function mgrResetAll(){if(!confirm('সব API-র usage reset করবা?'))return;try{const j=await api('/ui/api/manager/reset-all',{method:'POST',body:'{}'});toast(j.msg+' ✅');loadManager()}catch(e){toast(e.message,false)}}
 async function mgrSaveSettings(){try{await api('/ui/api/manager/settings',{method:'POST',body:JSON.stringify({auto_attach_new:document.getElementById('mgrAutoAttach').checked,default_limit:parseInt(document.getElementById('mgrDefLimit').value)||30,alerts_enabled:document.getElementById('mgrAlerts').checked,pool_size:parseInt(document.getElementById('mgrPool').value)||3})});toast('Manager settings saved ✅');mgrDirty={};loadManager()}catch(e){toast(e.message,false)}}
