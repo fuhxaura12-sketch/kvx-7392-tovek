@@ -1,19 +1,18 @@
 
-
 import io
 import json
 import os
 import threading
 
 import telebot
-from telebot.types import ( 
+from telebot.types import (
     ReplyKeyboardMarkup,
     KeyboardButton,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
 
-BOT_TOKEN = "8954451439:AAETKKrn5CPuUMLGc71CHvyrpy64woxlRqE"
+BOT_TOKEN = "8954451439:AAEj4Kk11TGE2p7ud2l5WPV2DeLeM7HXr8o"
 ADMIN_ID = 7010003376  
 
 _started = False
@@ -59,7 +58,8 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
         KeyboardButton("📋 All Keys"),
         KeyboardButton("📊 Remain Status"),
         KeyboardButton("🎛️ API Manager"),
-        KeyboardButton("⏭️ Next API"),
+        KeyboardButton("⏭️ Next /like"),
+        KeyboardButton("⏭️ Next /likez"),
         KeyboardButton("📈 Daily Report"),
         KeyboardButton("💾 Backup"),
     )
@@ -192,13 +192,15 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
         if not admin(message):
             return
         st = manager.global_status(discovered_fn())
-        cur = st["current"]
+        stz = manager.global_status(discovered_fn(), main="likez")
         text = (
             f"📊 <b>GLOBAL SYSTEM STATUS:</b>\n\n"
-            f"🌐 <b>Total Attached Limit:</b> {st['total_limit']}\n"
+            f"🌐 <b>Total Attached Limit (/like):</b> {st['total_limit']}\n"
             f"📉 <b>Global Used:</b> {st['global_used']}\n"
-            f"✅ <b>Total Remain (attached):</b> {st['remain']}\n"
-            f"🔄 <b>Rotation Pool:</b> {', '.join('/like' + str(x) for x in st.get('pool', [])) if st.get('pool') else '— none available —'}\n"
+            f"✅ <b>Total Remain (/like):</b> {st['remain']}\n"
+            f"🔄 <b>Rotation Pool (/like):</b> {', '.join('/like' + str(x) for x in st.get('pool', [])) if st.get('pool') else '— none available —'}\n"
+            f"✅ <b>Total Remain (/likez):</b> {stz['remain']}/{stz['total_limit']}\n"
+            f"🔄 <b>Rotation Pool (/likez):</b> {', '.join('/like' + str(x) for x in stz.get('pool', [])) if stz.get('pool') else '— none available —'}\n"
             f"💾 <b>State:</b> {st['backend']}\n\n"
             f"🔄 <b>Next Reset:</b> 04:00 AM (BD Time)"
         )
@@ -210,21 +212,26 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
     def manager_text_kb():
         disc = discovered_fn()
         st = manager.global_status(disc)
-        cur = st["current"]
+        stz = manager.global_status(disc, main="likez")
         pool = st.get("pool", [])
+        poolz = stz.get("pool", [])
         lines = [
             "🎛️ <b>API MANAGER — Main API Slots</b>\n",
-            f"🔄 <b>Rotation pool:</b> {', '.join('/like' + str(x) for x in pool) if pool else '— none —'}",
-            f"📊 <b>Attached remain:</b> {st['remain']}/{st['total_limit']}\n",
-            "<i>✅ = এই API main-এ কাজ করবে • ❌ = main-এ বন্ধ (direct /likeN চলবে)</i>\n",
+            f"🔄 <b>/like pool:</b> {', '.join('/like' + str(x) for x in pool) if pool else '— none —'}",
+            f"🔄 <b>/likez pool:</b> {', '.join('/like' + str(x) for x in poolz) if poolz else '— none —'}",
+            f"📊 <b>Attached remain:</b> /like {st['remain']}/{st['total_limit']} • /likez {stz['remain']}/{stz['total_limit']}\n",
+            "<i>প্রতি slot-এ দুইটা switch — /like আর /likez আলাদা আলাদা। ✅ = ওই main-এ কাজ করবে • ❌ = ওই main-এ বন্ধ (direct /likeN চলবে)</i>\n",
         ]
-        kb = InlineKeyboardMarkup(row_width=2)
+        kb = InlineKeyboardMarkup(row_width=3)
         for s in st["slots"]:
             mark = "🔄 " if s.get("in_pool") else ""
             label = f"{mark}/like{s['n']} — {s['used']}/{s['limit']}"
             kb.row(
                 InlineKeyboardButton(label, callback_data="noop"),
-                InlineKeyboardButton("✅ ON" if s["attached"] else "❌ OFF", callback_data=f"tgl:{s['n']}"),
+            )
+            kb.row(
+                InlineKeyboardButton("👍 /like " + ("✅ ON" if s["attached_like"] else "❌ OFF"), callback_data=f"tgl:like:{s['n']}"),
+                InlineKeyboardButton("🔤 /likez " + ("✅ ON" if s["attached_likez"] else "❌ OFF"), callback_data=f"tgl:likez:{s['n']}"),
             )
             kb.row(
                 InlineKeyboardButton("⬆️ আগে", callback_data=f"mv:-1:{s['n']}"),
@@ -232,7 +239,10 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
                 InlineKeyboardButton("🧪 Test", callback_data=f"tst:{s['n']}"),
             )
         kb.add(
-            InlineKeyboardButton("⏭️ Next API", callback_data="next"),
+            InlineKeyboardButton("⏭️ Next /like", callback_data="next:like"),
+            InlineKeyboardButton("⏭️ Next /likez", callback_data="next:likez"),
+        )
+        kb.add(
             InlineKeyboardButton("🔢 Set Limit", callback_data="limitmenu"),
         )
         kb.row(
@@ -248,17 +258,28 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
         text, kb = manager_text_kb()
         bot.send_message(message.chat.id, text, reply_markup=kb, parse_mode="HTML")
 
-    @bot.message_handler(func=lambda m: m.text == "⏭️ Next API")
+    def _next_api_reply(main):
+        endpoint = "/likez" if main == "likez" else "/like"
+        cur, changed = manager.next_api(discovered_fn(), main=main)
+        if cur is None:
+            return "⚠️ <b>No attached API with remain available.</b>", False
+        if changed:
+            return f"⏭️ <b>সামনের API পেছনে পাঠানো হয়েছে — {endpoint} pool-এর সামনে এখন /like{cur}</b>", True
+        return f"▶️ <b>Pool-এ একটাই API আছে: /like{cur}</b> — সরানোর কিছু নাই।", True
+
+    @bot.message_handler(func=lambda m: m.text == "⏭️ Next /like")
     def next_api_btn(message):
         if not admin(message):
             return
-        cur, changed = manager.next_api(discovered_fn())
-        if cur is None:
-            bot.send_message(message.chat.id, "⚠️ <b>No attached API with remain available.</b>", parse_mode="HTML")
-        elif changed:
-            bot.send_message(message.chat.id, f"⏭️ <b>সামনের API পেছনে পাঠানো হয়েছে — pool-এর সামনে এখন /like{cur}</b>", parse_mode="HTML")
-        else:
-            bot.send_message(message.chat.id, f"▶️ <b>Pool-এ একটাই API আছে: /like{cur}</b> — সরানোর কিছু নাই।", parse_mode="HTML")
+        text, _ok = _next_api_reply("like")
+        bot.send_message(message.chat.id, text, parse_mode="HTML")
+
+    @bot.message_handler(func=lambda m: m.text == "⏭️ Next /likez")
+    def next_api_btnz(message):
+        if not admin(message):
+            return
+        text, _ok = _next_api_reply("likez")
+        bot.send_message(message.chat.id, text, parse_mode="HTML")
 
     @bot.callback_query_handler(func=lambda c: True)
     def on_callback(call):
@@ -269,13 +290,22 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
             if data == "noop":
                 return bot.answer_callback_query(call.id)
             if data.startswith("tgl:"):
-                n = int(data.split(":")[1])
-                view = {s["n"]: s for s in manager.slot_view(discovered_fn())}
+                parts = data.split(":")
+                # V6: tgl:like:N / tgl:likez:N (legacy tgl:N = /like).
+                if len(parts) == 3:
+                    main = parts[1] if parts[1] in ("like", "likez") else "like"
+                    n = int(parts[2])
+                else:
+                    main, n = "like", int(parts[1])
+                view = {s["n"]: s for s in manager.slot_view(discovered_fn(), main=main)}
                 now = view.get(n, {}).get("attached", True)
-                manager.set_attached(n, not now)
-                bot.answer_callback_query(call.id, f"/like{n} main API: {'ON ✅' if not now else 'OFF ❌'}")
-            elif data == "next":
-                cur, changed = manager.next_api(discovered_fn())
+                manager.set_attached(n, not now, main=main)
+                endpoint = "/likez" if main == "likez" else "/like"
+                bot.answer_callback_query(call.id, f"/like{n} {endpoint}: {'ON ✅' if not now else 'OFF ❌'}")
+            elif data.startswith("next"):
+                # V6: next:like / next:likez (legacy "next" = /like).
+                main = "likez" if data == "next:likez" else "like"
+                cur, changed = manager.next_api(discovered_fn(), main=main)
                 if cur is None:
                     return bot.answer_callback_query(call.id, "No API available", show_alert=True)
                 bot.answer_callback_query(call.id, f"Pool-এর সামনে এখন /like{cur}" if changed else f"Pool-এ একটাই API: /like{cur}")
@@ -360,14 +390,16 @@ def start_bot(manager, discovered_fn, log=print, callbacks=None):
             return
         rep = manager.daily_report(discovered_fn())
         cur = rep["current"]
+        curz = rep["current_likez"]
         lines = [
             f"📈 <b>DAILY REPORT — {rep['date']}</b> <i>(04:00 BD reset)</i>\n",
             f"🔥 <b>আজকের successful like (main API):</b> {rep['global_used']}",
-            f"▶️ <b>Current:</b> {('/like' + str(cur)) if cur is not None else '— none —'} • <b>Remain:</b> {rep['remain']}/{rep['total_limit']}\n",
+            f"▶️ <b>Current /like:</b> {('/like' + str(cur)) if cur is not None else '— none —'} • <b>Remain:</b> {rep['remain']}/{rep['total_limit']}",
+            f"▶️ <b>Current /likez:</b> {('/like' + str(curz)) if curz is not None else '— none —'} • <b>Remain:</b> {rep['remain_likez']}/{rep['total_limit_likez']}\n",
             "<b>Slots:</b>",
         ]
         for s in rep["slots"]:
-            lines.append(f"{'▶️' if s['current'] else '•'} /like{s['n']} — {s['used']}/{s['limit']} {'✅' if s['attached'] else '❌ detached'}")
+            lines.append(f"{'▶️' if s['current'] else '•'} /like{s['n']} — {s['used']}/{s['limit']} • /like {'✅' if s['attached_like'] else '❌'} • /likez {'✅' if s['attached_likez'] else '❌'}")
         if rep["keys"]:
             lines.append("\n<b>Top keys:</b>")
             for k in rep["keys"][:10]:
